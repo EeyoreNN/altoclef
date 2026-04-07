@@ -1822,6 +1822,7 @@ public class BeatMinecraftTask extends Task {
      */
     private Task getEnderPearlTask(AltoClef mod, int count) {
         if (mod.getEntityTracker().itemDropped(Items.ENDER_PEARL)) {
+            mod.log("[Pearls] Picking up dropped ender pearl");
             return new PickupDroppedItemTask(Items.ENDER_PEARL, 1);
         }
 
@@ -1829,10 +1830,12 @@ public class BeatMinecraftTask extends Task {
         if (config.barterPearlsInsteadOfEndermanHunt) {
             // Check if Golden Helmet is not equipped, and equip it.
             if (!StorageHelper.isArmorEquipped(Items.GOLDEN_HELMET)) {
+                mod.log("[Pearls] Equipping golden helmet for piglin safety");
                 return new EquipArmorTask(Items.GOLDEN_HELMET);
             }
-            // Trade with Piglins for Ender Pearls.
-            return new TradeWithPiglinsTask(32, Items.ENDER_PEARL, count);
+            // Raid bastion: mine gold blocks + loot chests + trade with piglins
+            mod.log("[Pearls] Using bastion raid strategy for " + count + " ender pearls");
+            return new RaidBastionTask(count);
         }
 
         boolean endermanFound = mod.getEntityTracker().entityFound(EndermanEntity.class);
@@ -1842,12 +1845,14 @@ public class BeatMinecraftTask extends Task {
         if (endermanFound || pearlDropped) {
             Optional<Entity> toKill = mod.getEntityTracker().getClosestEntity(EndermanEntity.class);
             if (toKill.isPresent() && mod.getEntityTracker().isEntityReachable(toKill.get())) {
+                mod.log("[Pearls] Enderman found, killing for pearl");
                 return new KillEndermanTask(count);
             }
         }
 
         // Search for Ender Pearls within the warped forest biome.
         setDebugState("Waiting for endermen to spawn... ");
+        mod.log("[Pearls] No endermen found, waiting...");
         return null;
     }
 
@@ -2262,15 +2267,22 @@ public class BeatMinecraftTask extends Task {
                 }
 
                 double rodDistance = mod.getBlockScanner().distanceToClosest(Blocks.NETHER_BRICKS);
-                double pearlDistance = mod.getBlockScanner().distanceToClosest(Blocks.TWISTING_VINES, Blocks.TWISTING_VINES_PLANT, Blocks.WARPED_HYPHAE, Blocks.WARPED_NYLIUM);
+                // Search for bastion blocks instead of warped forest — piglin trading is faster than enderman hunting
+                double pearlDistance = mod.getBlockScanner().distanceToClosest(Blocks.GILDED_BLACKSTONE, Blocks.POLISHED_BLACKSTONE_BRICKS, Blocks.GOLD_BLOCK);
+                // Also check warped forest as fallback
+                double warpedDistance = mod.getBlockScanner().distanceToClosest(Blocks.TWISTING_VINES, Blocks.TWISTING_VINES_PLANT, Blocks.WARPED_HYPHAE, Blocks.WARPED_NYLIUM);
+                if (pearlDistance == Double.POSITIVE_INFINITY) {
+                    pearlDistance = warpedDistance; // fallback to warped forest if no bastion found
+                }
 
                 if (pearlDistance == Double.POSITIVE_INFINITY && rodDistance == Double.POSITIVE_INFINITY) {
-                    setDebugState("Neither fortress or warped forest found... wandering");
+                    setDebugState("Neither fortress or bastion found... wandering");
                     if (isTaskRunning(mod, searchTask)) {
                         return searchTask;
                     }
 
-                    searchTask = new SearchChunkForBlockTask(Blocks.TWISTING_VINES, Blocks.TWISTING_VINES_PLANT, Blocks.WARPED_HYPHAE, Blocks.WARPED_NYLIUM, Blocks.NETHER_BRICKS);
+                    // Search for bastion blocks AND fortress blocks AND warped forest as fallback
+                    searchTask = new SearchChunkForBlockTask(Blocks.GILDED_BLACKSTONE, Blocks.POLISHED_BLACKSTONE_BRICKS, Blocks.GOLD_BLOCK, Blocks.NETHER_BRICKS, Blocks.TWISTING_VINES, Blocks.WARPED_NYLIUM);
                     return searchTask;
                 }
 
@@ -2333,24 +2345,37 @@ public class BeatMinecraftTask extends Task {
                 }
 
 
-                if (!mod.getBlockScanner().anyFound(Blocks.TWISTING_VINES, Blocks.TWISTING_VINES_PLANT, Blocks.WARPED_HYPHAE, Blocks.WARPED_NYLIUM)) {
+                // Search for bastion blocks first, warped forest as fallback
+                boolean bastionFound = mod.getBlockScanner().anyFound(Blocks.GILDED_BLACKSTONE, Blocks.POLISHED_BLACKSTONE_BRICKS, Blocks.GOLD_BLOCK);
+                boolean warpedFound = mod.getBlockScanner().anyFound(Blocks.TWISTING_VINES, Blocks.TWISTING_VINES_PLANT, Blocks.WARPED_HYPHAE, Blocks.WARPED_NYLIUM);
+
+                if (!bastionFound && !warpedFound) {
+                    mod.log("[Nether] No bastion or warped forest found, wandering...");
                     return new TimeoutWanderTask();
                 }
 
                 if (!gotToBiome && (biomePos == null || !WorldHelper.inRangeXZ(mod.getPlayer(), biomePos, 30) || !mod.getClientBaritone().getPathingBehavior().isSafeToCancel())) {
                     if (biomePos != null) {
-                        setDebugState("Going to biome");
-
+                        setDebugState("Going to " + (bastionFound ? "bastion" : "warped forest"));
                         return new GetWithinRangeOfBlockTask(biomePos, 20);
                     } else {
                         gettingPearls = true;
-                        setDebugState("Getting Ender Pearls");
-                        Optional<BlockPos> closestBlock = mod.getBlockScanner().getNearestBlock(Blocks.TWISTING_VINES, Blocks.TWISTING_VINES_PLANT, Blocks.WARPED_HYPHAE, Blocks.WARPED_NYLIUM);
+                        // Prefer bastion blocks over warped forest
+                        Optional<BlockPos> closestBlock;
+                        if (bastionFound) {
+                            setDebugState("Navigating to bastion for piglin trading");
+                            mod.log("[Nether] Bastion found! Navigating for piglin bartering...");
+                            closestBlock = mod.getBlockScanner().getNearestBlock(Blocks.GILDED_BLACKSTONE, Blocks.POLISHED_BLACKSTONE_BRICKS, Blocks.GOLD_BLOCK);
+                        } else {
+                            setDebugState("Getting Ender Pearls (warped forest fallback)");
+                            mod.log("[Nether] No bastion found, falling back to warped forest...");
+                            closestBlock = mod.getBlockScanner().getNearestBlock(Blocks.TWISTING_VINES, Blocks.TWISTING_VINES_PLANT, Blocks.WARPED_HYPHAE, Blocks.WARPED_NYLIUM);
+                        }
 
                         if (closestBlock.isPresent()) {
                             biomePos = closestBlock.get();
                         } else {
-                            setDebugState("biome not found, wandering");
+                            setDebugState("target not found, wandering");
                         }
                         return new TimeoutWanderTask();
                     }
